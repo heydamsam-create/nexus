@@ -6,7 +6,7 @@
 
 ## Criterio de evidencia
 
-Este informe se basa en la inspección estática del código fuente, los scripts SQL y la configuración versionada. No se ejecutó la aplicación ni se hicieron pruebas contra una instancia de SQL Server; por tanto, no se afirma que el servidor exista, que el esquema esté desplegado o que un flujo haya funcionado en ejecución. Los fragmentos son citas breves de ubicaciones reales. Los números de línea pueden cambiar si cambia el código.
+Este informe se basa en la inspección estática del código fuente, los scripts SQL y la configuración versionada. Además, se realizaron pruebas manuales de ejecución de NEXUS, guardado y recuperación de partidas, consulta del historial y verificación de la base de datos mediante SQL Server Management Studio (SSMS). La conexión de SSMS y la existencia de las tablas fueron comprobadas en el equipo local. No se verificó directamente desde la aplicación una conexión SQL exitosa ni se inspeccionó un host Proxmox. Los fragmentos de código corresponden a ubicaciones reales del proyecto.
 
 # MISIÓN 01 — TECHNICAL ASSESSMENT
 
@@ -147,10 +147,15 @@ No se observa interfaz de mantenimiento para crear/editar/borrar perfiles, exped
 
 **Necesita prueba manual / no confirmado por inspección:**
 
-- Que `NexusDB` exista, que los scripts se hayan aplicado y que el servidor/instancia estén disponibles desde el equipo cliente.
-- Que la cuenta que ejecuta la app tenga permisos suficientes, incluida la alteración de tabla que puede hacer `EnsureExplorationStateColumn`.
-- Guardar una partida nueva y una existente; cerrar/volver a abrir la app; verificar que aparece en carga y que etapa, decisiones, recursos, posición, puertas, inventario, eventos y enemigos se restauran correctamente.
-- Comprobar errores de conexión, JSON inválido, juego completado y múltiples ranuras/cadetes. No se ejecutaron pruebas en esta revisión ni se afirma que estos escenarios se hayan probado.
+- La disponibilidad del servidor SQL Server desde la aplicación NEXUS y los permisos efectivos de la cuenta utilizada por la aplicación.
+
+- La restauración de todos los elementos del mapa en distintos escenarios, incluidos puertas, eventos y enemigos.
+
+- El comportamiento ante errores de conexión y JSON inválido.
+
+- El comportamiento al completar una misión y al utilizar múltiples ranuras o cadetes.
+
+Las pruebas manuales de guardado, recuperación, historial y consultas de Cadetes y Expediciones se describen en la sección 8. No se probaron todos los escenarios posibles.
 
 ## Mejoras propuestas para la base de datos
 
@@ -183,7 +188,7 @@ No se observa interfaz de mantenimiento para crear/editar/borrar perfiles, exped
 
 **Estimación sujeta a aprobación del docente:** 2 vCPU, 8 GB RAM y 100 GB SSD son una propuesta preliminar, no un dimensionamiento medido ni una asignación aprobada. Ajustar con número de clientes, pruebas de carga, edición/licencia SQL, política institucional de backup y recursos de Proxmox disponibles.
 
-**Pendiente de confirmar antes de aprovisionar:** edición y versión de SQL Server compatibles y licenciadas; versión/licencia de Windows Server; si se instalará SQL Server Express u otra edición; puerto e instancia; DNS/IP; firewall y segmentación; método de autenticación y permisos; responsables y destino de copias de seguridad; capacidad real de almacenamiento y retención. No se inspeccionó un host Proxmox ni se verificó una instalación SQL Server.
+**Pendiente de confirmar antes de aprovisionar:** edición y versión de SQL Server compatibles y licenciadas; versión/licencia de Windows Server; si se instalará SQL Server Express u otra edición; puerto e instancia; DNS/IP; firewall y segmentación; método de autenticación y permisos; responsables y destino de copias de seguridad; capacidad real de almacenamiento y retención. No se inspeccionó un host Proxmox ni se verificaron la versión, edición o configuración de una instalación SQL Server destinada a ese entorno.
 
 ## Referencias locales revisadas
 
@@ -196,3 +201,22 @@ No se observa interfaz de mantenimiento para crear/editar/borrar perfiles, exped
 - `NEXUS_WindowsForms/NEXUS_WindowsForms.csproj`
 - `database/01_CreateDatabase.sql` y `database/02_AddExplorationSave.sql`
 - `README.md`, `docs/arquitectura-actual.md`, `docs/modelo-de-datos-propuesto.md`
+
+## 8. Resultados de las pruebas manuales
+
+Durante la revisión se realizaron las siguientes comprobaciones:
+
+| Prueba | Resultado |
+|---|---|
+| Ejecución de NEXUS | Correcta |
+| Guardado de expedición | Correcto |
+| Recuperación de partida guardada | Correcta |
+| Conservación de posición, recursos e inventario | Correcta |
+| Visualización del historial de misiones | Correcta |
+| Conexión con SQL Server Management Studio | Correcta |
+| Existencia de la base de datos NexusDB | Comprobada |
+| Existencia de las cinco tablas | Comprobada |
+| Consulta de registros de Cadetes | Correcta |
+| Consulta de registros de Expediciones | Correcta |
+
+**Observación:** Las pruebas se realizaron manualmente. Los resultados corresponden a las comprobaciones efectuadas durante la revisión.
