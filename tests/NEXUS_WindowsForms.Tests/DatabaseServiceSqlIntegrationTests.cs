@@ -175,15 +175,61 @@ public sealed class DatabaseServiceSqlIntegrationTests
         });
     }
 
-    /// <summary>
-    /// PENDING separate authorization: a temporary, test-cadet-scoped SQL trigger is needed to
-    /// force an error during the statistics UPDATE and verify rollback of result, decisions, and stats.
-    /// The trigger is intentionally not created or simulated by this test suite yet.
-    /// </summary>
-    [Fact(Skip = "Pending separate authorization for a temporary SQL trigger in the test database.")]
+    [SqlIntegrationFact]
     public void TransactionFailure_RollsBackResultDecisionsAndCadetStatistics()
     {
-        throw new NotSupportedException("This integration case requires separate trigger authorization.");
+        RunInIsolatedDatabase(scope =>
+        {
+            string cadetName = scope.CreateUniqueCadet();
+            int cadetId = scope.CadetId!.Value;
+            CadetStats initial = scope.ReadCadetStats(cadetId);
+            Assert.Equal(new CadetStats(0, 0), initial);
+            Assert.Equal(0, scope.CountExpeditionsForCadet(cadetId));
+
+            MissionResult result = CreateResult(Guid.NewGuid(), score: 88);
+            var decisions = new List<MissionDecision>
+            {
+                new("Exploration", "SEND_PROBE"),
+                new("Approach", "FOLLOW_SIGNAL")
+            };
+            string triggerName = scope.CreateTemporaryStatsFailureTriggerName();
+            Exception? testFailure = null;
+
+            try
+            {
+                scope.CreateStatsFailureTrigger(triggerName, cadetId);
+
+                SqlException failure = Assert.Throws<SqlException>(() =>
+                    scope.SaveWithRealService(result, cadetName, decisions));
+
+                Assert.Equal(51010, failure.Number);
+                Assert.Equal(0, scope.CountResults(result.Id));
+                Assert.Equal(0, scope.CountDecisionsForResult(result.Id));
+                Assert.Equal(0, scope.CountExpeditionsForCadet(cadetId));
+                Assert.Equal(initial, scope.ReadCadetStats(cadetId));
+            }
+            catch (Exception exception)
+            {
+                testFailure = exception;
+                throw;
+            }
+            finally
+            {
+                try
+                {
+                    scope.DropTemporaryTrigger(triggerName);
+                }
+                catch (Exception cleanupException)
+                {
+                    if (testFailure is null)
+                    {
+                        ExceptionDispatchInfo.Capture(cleanupException).Throw();
+                    }
+
+                    testFailure.Data["NEXUS.SqlIntegration.TriggerCleanupException"] = cleanupException;
+                }
+            }
+        });
     }
 
     private static MissionResult CreateResult(Guid id, int score) => new()
@@ -371,6 +417,95 @@ public sealed class DatabaseServiceSqlIntegrationTests
             using SqlDataReader reader = command.ExecuteReader();
             Assert.True(reader.Read());
             return new CadetStats(reader.GetInt32(0), reader.GetInt32(1));
+        }
+
+        public int CountExpeditionsForCadet(int cadetId)
+        {
+            AssertTargetDatabase();
+            using SqlConnection connection = Database.GetConnection();
+            connection.Open();
+            using SqlCommand command = new(
+                "SELECT COUNT(*) FROM dbo.Expediciones WHERE IdCadete = @IdCadete;",
+                connection);
+            command.Parameters.AddWithValue("@IdCadete", cadetId);
+            return Convert.ToInt32(command.ExecuteScalar());
+        }
+
+        public string CreateTemporaryStatsFailureTriggerName()
+        {
+            return $"TR_NEXUS_IT_StatsFailure_{Guid.NewGuid():N}";
+        }
+
+        public void CreateStatsFailureTrigger(string triggerName, int cadetId)
+        {
+            AssertTargetDatabase();
+            ValidateTemporaryTriggerName(triggerName);
+            if (cadetId <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(cadetId));
+            }
+
+            using SqlConnection connection = Database.GetConnection();
+            connection.Open();
+            string sql = $@"
+                CREATE TRIGGER dbo.[{triggerName}]
+                ON dbo.Cadetes
+                AFTER UPDATE
+                AS
+                BEGIN
+                    SET NOCOUNT ON;
+
+                    IF EXISTS
+                    (
+                        SELECT 1
+                        FROM inserted AS updatedCadet
+                        INNER JOIN deleted AS previousCadet
+                            ON previousCadet.IdCadete = updatedCadet.IdCadete
+                        WHERE updatedCadet.IdCadete = {cadetId}
+                          AND updatedCadet.ExpedicionesTotales = previousCadet.ExpedicionesTotales + 1
+                    )
+                    BEGIN
+                        THROW 51010, 'NEXUS_SQL_INTEGRATION_FORCED_STATS_FAILURE', 1;
+                    END;
+                END;";
+
+            using SqlCommand command = new(sql, connection);
+            command.ExecuteNonQuery();
+        }
+
+        public void DropTemporaryTrigger(string triggerName)
+        {
+            AssertTargetDatabase();
+            ValidateTemporaryTriggerName(triggerName);
+
+            using SqlConnection connection = Database.GetConnection();
+            connection.Open();
+            const string sql = @"
+                DECLARE @triggerObjectName nvarchar(258) =
+                    QUOTENAME(N'dbo') + N'.' + QUOTENAME(@TriggerName);
+                IF OBJECT_ID(@triggerObjectName, N'TR') IS NOT NULL
+                BEGIN
+                    DECLARE @dropSql nvarchar(400) = N'DROP TRIGGER ' + @triggerObjectName + N';';
+                    EXEC sys.sp_executesql @dropSql;
+                END;
+                SELECT OBJECT_ID(@triggerObjectName, N'TR');";
+
+            using SqlCommand command = new(sql, connection);
+            command.Parameters.AddWithValue("@TriggerName", triggerName);
+            object? remainingTrigger = command.ExecuteScalar();
+            Assert.True(
+                remainingTrigger is null || remainingTrigger == DBNull.Value,
+                $"The temporary SQL trigger {triggerName} still exists after cleanup.");
+        }
+
+        private static void ValidateTemporaryTriggerName(string triggerName)
+        {
+            const string prefix = "TR_NEXUS_IT_StatsFailure_";
+            if (!triggerName.StartsWith(prefix, StringComparison.Ordinal)
+                || !Guid.TryParseExact(triggerName[prefix.Length..], "N", out _))
+            {
+                throw new ArgumentException("Only a generated NEXUS integration-test trigger can be used.", nameof(triggerName));
+            }
         }
 
         public int CountResults(Guid resultId)
