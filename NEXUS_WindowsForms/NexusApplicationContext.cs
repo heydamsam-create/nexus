@@ -6,6 +6,8 @@ namespace NEXUS_WindowsForms
     internal sealed class NexusApplicationContext : ApplicationContext
     {
         private readonly MissionHistoryStore _historyStore;
+        private readonly DatabaseService _databaseService;
+        private readonly MissionResultSyncCoordinator _resultSyncCoordinator;
         private readonly Form1 _menu;
         private readonly FormMision _mission;
         private readonly FormInformacion _information;
@@ -15,6 +17,14 @@ namespace NEXUS_WindowsForms
         internal NexusApplicationContext()
         {
             _historyStore = new MissionHistoryStore();
+            _databaseService = new DatabaseService();
+            _resultSyncCoordinator = new MissionResultSyncCoordinator(
+                _historyStore,
+                result => _databaseService.GuardarResultadoMision(
+                    result,
+                    result.IdExpedicion,
+                    result.NombreCadete,
+                    result.DecisionHistory));
             _menu = new Form1();
             _mission = new FormMision();
             _information = new FormInformacion();
@@ -36,27 +46,71 @@ namespace NEXUS_WindowsForms
             _information.FormClosing += OnSecondaryFormClosing;
             _records.FormClosing += OnSecondaryFormClosing;
             _menu.FormClosing += OnMenuFormClosing;
+            _menu.Shown += Menu_Shown;
 
             _menu.Show();
         }
 
-        private void OpenRecords()
+        private async void Menu_Shown(object? sender, EventArgs e)
         {
+            _menu.Shown -= Menu_Shown;
+            await RetryPendingResultsAsync(showSummary: true);
+        }
+
+        private async void OpenRecords()
+        {
+            await RetryPendingResultsAsync(showSummary: true);
             _records.RefreshHistory();
             ShowScreen(_records);
         }
 
         private void SaveMissionResult(MissionResult result)
         {
-            if (!_historyStore.TrySave(result, out _, out string errorMessage))
+            MissionSyncAttempt attempt = _resultSyncCoordinator.SaveAndSynchronize(result);
+            if (!attempt.LocalPendingSaved && !attempt.SqlConfirmed)
             {
                 MessageBox.Show(
                     _mission,
-                    $"No se pudo guardar el resultado de esta misión.\r\n\r\n{errorMessage}",
-                    "NEXUS | No se guardó la misión",
+                    $"No se pudo guardar el resultado en la cola local ni en SQL Server.\r\n\r\n{attempt.ErrorMessage}",
+                    "NEXUS | Resultado no persistido",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }
+        }
+
+        private async Task RetryPendingResultsAsync(bool showSummary)
+        {
+            MissionSyncRetryReport report = await Task.Run(_resultSyncCoordinator.RetryPending);
+            if (!showSummary || _isShuttingDown)
+            {
+                return;
+            }
+
+            if (report.ErrorMessage is not null)
+            {
+                MessageBox.Show(
+                    _menu,
+                    $"No se pudo revisar la cola local de resultados.\r\n\r\n{report.ErrorMessage}",
+                    "NEXUS | Sincronización pendiente",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (report.PendingAtStart == 0)
+            {
+                return;
+            }
+
+            string message = report.StillPending == 0
+                ? $"Se sincronizaron {report.Synchronized} resultado(s) pendiente(s) con SQL Server."
+                : $"Se sincronizaron {report.Synchronized} resultado(s). Quedan {report.StillPending} pendiente(s), conservados en el almacenamiento local.\r\n\r\n{report.ErrorMessage}";
+            MessageBox.Show(
+                _menu,
+                message,
+                "NEXUS | Estado de resultados",
+                MessageBoxButtons.OK,
+                report.StillPending == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         private void ShowScreen(Form screenToShow)
@@ -99,6 +153,35 @@ namespace NEXUS_WindowsForms
             if (_isShuttingDown)
             {
                 return;
+            }
+
+            if (_mission.HasUnpersistedFinalResult)
+            {
+                DialogResult recoveryChoice = MessageBox.Show(
+                    _menu,
+                    "Hay un resultado final que no se pudo guardar ni en el historial local ni en SQL Server. Solo permanece en memoria junto con el ID de expedición.\r\n\r\nSí: reintentar ahora. Si falla, NEXUS seguirá abierto.\r\nNo: cerrar NEXUS y aceptar que se perderá.\r\nCancelar: volver a NEXUS.",
+                    "NEXUS | Resultado sin guardar",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button3);
+
+                if (recoveryChoice == DialogResult.Cancel)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+
+                if (recoveryChoice == DialogResult.Yes && !_mission.RetryFinalResultPersistence())
+                {
+                    MessageBox.Show(
+                        _menu,
+                        "El resultado sigue únicamente en memoria. NEXUS permanecerá abierto para que puedas volver a intentar.",
+                        "NEXUS | Reintento pendiente",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    e.Cancel = true;
+                    return;
+                }
             }
 
             DialogResult confirmation = MessageBox.Show(

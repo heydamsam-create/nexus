@@ -58,6 +58,19 @@ namespace NEXUS_WindowsForms
 
         public MissionResult? LastResult { get; private set; }
 
+        internal bool HasUnpersistedFinalResult =>
+            RequiresPersistenceBeforeDiscard(LastResult);
+
+        internal static bool RequiresPersistenceBeforeDiscard(MissionResult? result) =>
+            result is not null &&
+            !result.ResultadoEnColaLocal &&
+            !result.SqlConfirmadoEnEstaEjecucion;
+
+        internal static bool CanRestartAfterResultCheck(MissionResult? result, Func<MissionResult, bool> retryPersistence)
+        {
+            return !RequiresPersistenceBeforeDiscard(result) || retryPersistence(result!);
+        }
+
         public FormMision()
         {
             InitializeComponent();
@@ -703,6 +716,11 @@ namespace NEXUS_WindowsForms
         {
             if (optionId == "RESTART")
             {
+                if (!CanRestartAfterResultCheck(LastResult, _ => ConfirmRetryBeforeRestart()))
+                {
+                    return;
+                }
+
                 _game.Reset();
                 _explorationView.RestoreState(new ExplorationSaveState());
                 _currentExpeditionId = null;
@@ -716,20 +734,18 @@ namespace NEXUS_WindowsForms
             if (result is not null)
             {
                 LastResult = result;
-                try
-                {
-                    _db.GuardarResultadoMision(result, _currentExpeditionId, _currentCadetName);
-                    _saveStatusLabel.ForeColor = Color.FromArgb(101, 244, 194);
-                    _saveStatusLabel.Text = $"SQL SERVER: MISIÓN COMPLETADA Y REGISTRADA EN BITÁCORA ({DateTime.Now:HH:mm:ss})";
-                }
-                catch (Exception ex)
-                {
-                    _saveStatusLabel.ForeColor = NexusTheme.Error;
-                    _saveStatusLabel.Text = $"ERROR SQL AL GUARDAR RESULTADO: {ex.Message}";
-                }
+                result.IdExpedicion = _currentExpeditionId;
+                result.NombreCadete = _currentCadetName;
+                result.DecisionHistory = _game.DecisionHistory.ToList();
+                result.EstadoSincronizacion = MissionSyncStatus.Pending;
 
-                _currentExpeditionId = null;
+                // The application context queues this record locally before attempting SQL.
                 MissionCompleted?.Invoke(result);
+                UpdateFinalResultStatus(result);
+                if (!HasUnpersistedFinalResult)
+                {
+                    _currentExpeditionId = null;
+                }
             }
             else
             {
@@ -739,14 +755,53 @@ namespace NEXUS_WindowsForms
             RenderMission();
         }
 
+        private bool ConfirmRetryBeforeRestart()
+        {
+            DialogResult retryChoice = MessageBox.Show(
+                this,
+                "El resultado final aún no está guardado ni localmente ni en SQL Server. ¿Quieres reintentar el guardado antes de iniciar otra misión?",
+                "NEXUS | Resultado sin guardar",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button1);
+
+            if (retryChoice != DialogResult.Yes)
+            {
+                return false;
+            }
+
+            if (RetryFinalResultPersistence())
+            {
+                return true;
+            }
+
+            MessageBox.Show(
+                this,
+                "El resultado sigue sin persistencia confirmada. Se conservó junto con el ID de expedición y no se iniciará otra misión.",
+                "NEXUS | Reintento fallido",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return false;
+        }
+
         private void SaveCurrentExpedition(bool showDialog)
         {
             if (_game.CurrentStageKey == "Completed")
             {
+                if (LastResult?.EstadoSincronizacion == MissionSyncStatus.Pending)
+                {
+                    RetryFinalResultPersistence();
+                }
+
                 if (showDialog)
                 {
+                    string estado = LastResult?.EstadoSincronizacion == MissionSyncStatus.Synchronized
+                        ? "El resultado está registrado en SQL Server."
+                        : LastResult?.ResultadoEnColaLocal == true
+                            ? "El resultado está pendiente de sincronización y se conserva localmente."
+                            : "No se pudo guardar el resultado. Sigue en memoria; vuelve a intentar antes de cerrar NEXUS.";
                     MessageBox.Show(
-                        "La misión actual ya finalizó y su resultado fue registrado en la Bitácora de SQL Server.",
+                        estado,
                         "NEXUS // Bitácora",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Information);
@@ -769,7 +824,7 @@ namespace NEXUS_WindowsForms
                     _game.DescendedEarly,
                     _game.TrustedSignal,
                     _game.SentProbe,
-                    _game.Decisions,
+                    _game.DecisionHistory,
                     JsonSerializer.Serialize(_explorationView.State));
 
                 _saveStatusLabel.ForeColor = Color.FromArgb(101, 244, 194);
@@ -794,6 +849,54 @@ namespace NEXUS_WindowsForms
                 {
                     MessageBox.Show($"No se pudo guardar en SQL Server:\n{ex.Message}", "Error SQL", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
+            }
+        }
+
+        internal bool RetryFinalResultPersistence()
+        {
+            if (LastResult is null || LastResult.EstadoSincronizacion != MissionSyncStatus.Pending)
+            {
+                return LastResult?.EstadoSincronizacion == MissionSyncStatus.Synchronized ||
+                    LastResult?.ResultadoEnColaLocal == true;
+            }
+
+            MissionCompleted?.Invoke(LastResult);
+            UpdateFinalResultStatus(LastResult);
+            bool persisted = !HasUnpersistedFinalResult;
+            if (persisted)
+            {
+                _currentExpeditionId = null;
+            }
+
+            return persisted;
+        }
+
+        private void UpdateFinalResultStatus(MissionResult result)
+        {
+            if (result.EstadoSincronizacion == MissionSyncStatus.Synchronized)
+            {
+                _saveStatusLabel.ForeColor = Color.FromArgb(101, 244, 194);
+                _saveStatusLabel.Text = $"SQL SERVER: MISIÓN COMPLETADA Y REGISTRADA EN BITÁCORA ({DateTime.Now:HH:mm:ss})";
+            }
+            else if (result.SqlConfirmadoEnEstaEjecucion)
+            {
+                _saveStatusLabel.ForeColor = Color.FromArgb(255, 193, 92);
+                _saveStatusLabel.Text = "SQL CONFIRMÓ EL RESULTADO; SE REINTENTARÁ ACTUALIZAR EL ESTADO LOCAL";
+            }
+            else if (result.ErrorSincronizacion?.StartsWith("Conflicto de resultado", StringComparison.Ordinal) == true)
+            {
+                _saveStatusLabel.ForeColor = NexusTheme.Error;
+                _saveStatusLabel.Text = "CONFLICTO SQL: EL RESULTADO SE CONSERVA LOCALMENTE Y REQUIERE REVISIÓN";
+            }
+            else if (result.ResultadoEnColaLocal)
+            {
+                _saveStatusLabel.ForeColor = Color.FromArgb(255, 193, 92);
+                _saveStatusLabel.Text = "RESULTADO PENDIENTE: GUARDADO LOCAL; SE REINTENTARÁ LA SINCRONIZACIÓN";
+            }
+            else
+            {
+                _saveStatusLabel.ForeColor = NexusTheme.Error;
+                _saveStatusLabel.Text = "ERROR: RESULTADO SOLO EN MEMORIA; REINTENTA ANTES DE CERRAR NEXUS";
             }
         }
 

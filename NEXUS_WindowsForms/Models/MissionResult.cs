@@ -1,11 +1,22 @@
 namespace NEXUS_WindowsForms.Models
 {
+    public enum MissionSyncStatus
+    {
+        LocalOnly = 0,
+        Pending = 1,
+        Synchronized = 2
+    }
+
     /// <summary>
-    /// Resultado de una misión, preparado para el futuro historial de NEXUS.
+    /// Mission result and the local outbox metadata used to synchronize it with SQL Server.
     /// </summary>
     public sealed class MissionResult
     {
         public Guid Id { get; set; } = Guid.NewGuid();
+        public int? IdExpedicion { get; set; }
+        public string NombreCadete { get; set; } = "Cadete Vance";
+        public MissionSyncStatus EstadoSincronizacion { get; set; } = MissionSyncStatus.LocalOnly;
+        public List<MissionDecision> DecisionHistory { get; set; } = new();
         public string MissionName { get; set; } = string.Empty;
         public DateTime CompletedAt { get; set; }
         public string Outcome { get; set; } = string.Empty;
@@ -15,5 +26,14 @@ namespace NEXUS_WindowsForms.Models
         public int HullIntegrity { get; set; }
         public int DataRecovered { get; set; }
         public List<string> Decisions { get; set; } = new();
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal bool ResultadoEnColaLocal { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal string? ErrorSincronizacion { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal bool SqlConfirmadoEnEstaEjecucion { get; set; }
     }
 }
