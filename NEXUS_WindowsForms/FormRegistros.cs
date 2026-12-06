@@ -302,10 +302,7 @@ namespace NEXUS_WindowsForms
 
         private void ShowDetails(MissionResult result)
         {
-            List<string> decisions = result.Decisions ?? new List<string>();
-            string decisionsText = decisions.Count == 0
-                ? "Sin decisiones registradas."
-                : string.Join(Environment.NewLine, decisions.Select(decision => $"• {decision}"));
+            string decisionsText = FormatDecisionHistory(result);
 
             _detailsTextBox.Text =
                 $"MISIÓN\r\n{result.MissionName}\r\n\r\n" +
@@ -318,6 +315,42 @@ namespace NEXUS_WindowsForms
                 $"Datos recuperados: {result.DataRecovered}%\r\n" +
                 $"Puntuación: {result.Score}\r\n\r\n" +
                 $"DECISIONES\r\n{decisionsText}";
+        }
+
+        internal static string FormatDecisionHistory(MissionResult result)
+        {
+            List<string> decisions = result.Decisions ?? new List<string>();
+
+            if (result.DecisionHistoryEntries.Count > 0)
+            {
+                return string.Join(
+                    Environment.NewLine,
+                    result.DecisionHistoryEntries.Select(entry =>
+                    {
+                        string stage = string.IsNullOrWhiteSpace(entry.Etapa)
+                            ? "Etapa no registrada"
+                            : entry.Etapa;
+                        return $"• Paso {entry.NumeroPaso} — {stage}: {entry.OpcionElegida}";
+                    }));
+            }
+
+            if (result.DecisionHistory.Count > 0)
+            {
+                return string.Join(
+                    Environment.NewLine,
+                    result.DecisionHistory.Select((decision, index) =>
+                    {
+                        string stage = string.IsNullOrWhiteSpace(decision.Etapa)
+                            ? "Etapa no registrada"
+                            : decision.Etapa;
+                        return $"• Paso {index + 1} — {stage}: {decision.OpcionElegida}";
+                    }));
+            }
+
+            return decisions.Count == 0
+                ? "Sin decisiones registradas."
+                : string.Join(Environment.NewLine, decisions.Select((decision, index) =>
+                    $"• Paso {index + 1} — Etapa no registrada: {decision}"));
         }
 
         private void btnVolver_Click(object? sender, EventArgs e)

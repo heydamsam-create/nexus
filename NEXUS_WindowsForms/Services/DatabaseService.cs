@@ -6,6 +6,27 @@ using NEXUS_WindowsForms.Models;
 
 namespace NEXUS_WindowsForms.Services
 {
+    internal sealed record PersistedMissionResultSnapshot(
+        int? IdExpedicion,
+        int? IdCadete,
+        string NombreMision,
+        string Desenlace,
+        string Resumen,
+        int Puntuacion,
+        int Oxigeno,
+        int Casco,
+        int Datos,
+        DateTime FechaFinalizacion,
+        IReadOnlyList<MissionDecision> Decisiones);
+
+    internal sealed class MissionResultConflictException : InvalidOperationException
+    {
+        public MissionResultConflictException(Guid resultId)
+            : base($"Conflicto de resultado: el GUID {resultId} ya existe en SQL Server con contenido distinto. El registro existente no se modificó.")
+        {
+        }
+    }
+
     internal sealed class SavedExpeditionInfo
     {
         public int IdExpedicion { get; set; }
@@ -21,7 +42,7 @@ namespace NEXUS_WindowsForms.Services
         public bool SenalConfiable { get; set; }
         public bool SondaEnviada { get; set; }
         public DateTime FechaUltimoGuardado { get; set; }
-        public List<string> Decisiones { get; set; } = new();
+        public List<MissionDecision> Decisiones { get; set; } = new();
     }
 
     internal sealed class DatabaseService
@@ -111,7 +132,7 @@ namespace NEXUS_WindowsForms.Services
             bool descensoDirecto,
             bool senalConfiable,
             bool sondaEnviada,
-            IReadOnlyList<string> decisiones,
+            IReadOnlyList<MissionDecision> decisiones,
             string? estadoExploracionJson = null)
         {
             int idCadete = ObtenerOCrearCadete(nombreCadete);
@@ -198,27 +219,7 @@ namespace NEXUS_WindowsForms.Services
                     cmdEstado.ExecuteNonQuery();
                 }
 
-                // Sincronizar decisiones tomadas
-                const string deleteDecSql = "DELETE FROM dbo.DecisionesExpedicion WHERE IdExpedicion = @IdExpedicion;";
-                using (SqlCommand delCmd = new(deleteDecSql, conn, tx))
-                {
-                    delCmd.Parameters.AddWithValue("@IdExpedicion", idExpedicion);
-                    delCmd.ExecuteNonQuery();
-                }
-
-                const string insertDecSql = @"
-                    INSERT INTO dbo.DecisionesExpedicion (IdExpedicion, NumeroPaso, Etapa, OpcionElegida)
-                    VALUES (@IdExpedicion, @Paso, @Etapa, @Opcion);";
-
-                for (int i = 0; i < decisiones.Count; i++)
-                {
-                    using SqlCommand decCmd = new(insertDecSql, conn, tx);
-                    decCmd.Parameters.AddWithValue("@IdExpedicion", idExpedicion);
-                    decCmd.Parameters.AddWithValue("@Paso", i + 1);
-                    decCmd.Parameters.AddWithValue("@Etapa", etapaActual);
-                    decCmd.Parameters.AddWithValue("@Opcion", decisiones[i]);
-                    decCmd.ExecuteNonQuery();
-                }
+                SincronizarDecisiones(idExpedicion, decisiones, conn, tx);
 
                 tx.Commit();
                 return idExpedicion;
@@ -278,7 +279,7 @@ namespace NEXUS_WindowsForms.Services
             foreach (SavedExpeditionInfo exp in lista)
             {
                 const string decSql = @"
-                    SELECT OpcionElegida
+                    SELECT Etapa, OpcionElegida
                     FROM dbo.DecisionesExpedicion
                     WHERE IdExpedicion = @IdExpedicion
                     ORDER BY NumeroPaso ASC;";
@@ -288,7 +289,7 @@ namespace NEXUS_WindowsForms.Services
                 using SqlDataReader decReader = decCmd.ExecuteReader();
                 while (decReader.Read())
                 {
-                    exp.Decisiones.Add(decReader.GetString(0));
+                    exp.Decisiones.Add(new MissionDecision(decReader.GetString(0), decReader.GetString(1)));
                 }
             }
 
@@ -298,9 +299,18 @@ namespace NEXUS_WindowsForms.Services
         /// <summary>
         /// Guarda una misión finalizada en BitacoraMisiones (reemplaza al JSON).
         /// </summary>
-        public void GuardarResultadoMision(MissionResult result, int? idExpedicion = null, string nombreCadete = "Cadete Vance")
+        public void GuardarResultadoMision(
+            MissionResult result,
+            int? idExpedicion = null,
+            string nombreCadete = "Cadete Vance",
+            IReadOnlyList<MissionDecision>? decisiones = null)
         {
-            int idCadete = ObtenerOCrearCadete(nombreCadete);
+            if (result.Id == Guid.Empty)
+            {
+                throw new ArgumentException("El resultado debe tener un identificador GUID válido.", nameof(result));
+            }
+
+            int? idCadeteExistente = ObtenerIdCadeteExistente(nombreCadete);
 
             using SqlConnection conn = GetConnection();
             conn.Open();
@@ -308,15 +318,60 @@ namespace NEXUS_WindowsForms.Services
 
             try
             {
+                const string findResultSql = @"
+                    SELECT IdBitacora
+                    FROM dbo.BitacoraMisiones WITH (UPDLOCK, HOLDLOCK)
+                    WHERE IdResultadoCliente = @IdResultadoCliente;";
+
+                using (SqlCommand findCmd = new(findResultSql, conn, tx))
+                {
+                    findCmd.Parameters.AddWithValue("@IdResultadoCliente", result.Id);
+                    object? existingResultId = findCmd.ExecuteScalar();
+                    if (existingResultId != null && existingResultId != DBNull.Value)
+                    {
+                        PersistedMissionResultSnapshot persisted = ObtenerResultadoPersistido(
+                            result.Id,
+                            conn,
+                            tx) ?? throw new InvalidOperationException(
+                                $"No se pudo volver a leer el resultado SQL {result.Id}.");
+                        ValidarResultadoPersistido(
+                            result,
+                            idExpedicion,
+                            idCadeteExistente,
+                            decisiones,
+                            persisted);
+
+                        tx.Commit();
+                        return;
+                    }
+                }
+
+                int idCadete = idCadeteExistente ?? ObtenerOCrearCadete(nombreCadete);
+
+                int? idExpedicionFinal = idExpedicion;
+                if ((!idExpedicionFinal.HasValue || idExpedicionFinal.Value <= 0) && decisiones is { Count: > 0 })
+                {
+                    const string insertCompletedExpeditionSql = @"
+                        INSERT INTO dbo.Expediciones (IdCadete, NombreRanura, EtapaActual, EstadoExpedicion)
+                        OUTPUT INSERTED.IdExpedicion
+                        VALUES (@IdCadete, @Ranura, 'Completed', 'Completada');";
+
+                    using SqlCommand expeditionCmd = new(insertCompletedExpeditionSql, conn, tx);
+                    expeditionCmd.Parameters.AddWithValue("@IdCadete", idCadete);
+                    expeditionCmd.Parameters.AddWithValue("@Ranura", result.MissionName);
+                    idExpedicionFinal = Convert.ToInt32(expeditionCmd.ExecuteScalar());
+                }
+
                 const string insertBitacoraSql = @"
                     INSERT INTO dbo.BitacoraMisiones
-                    (IdExpedicion, NombreMision, Desenlace, Resumen, PuntuacionTotal, OxigenoFinal, CascoFinal, DatosFinales, FechaFinalizacion)
+                    (IdResultadoCliente, IdExpedicion, NombreMision, Desenlace, Resumen, PuntuacionTotal, OxigenoFinal, CascoFinal, DatosFinales, FechaFinalizacion)
                     VALUES
-                    (@IdExpedicion, @NombreMision, @Desenlace, @Resumen, @Puntuacion, @Oxigeno, @Casco, @Datos, @Fecha);";
+                    (@IdResultadoCliente, @IdExpedicion, @NombreMision, @Desenlace, @Resumen, @Puntuacion, @Oxigeno, @Casco, @Datos, @Fecha);";
 
                 using (SqlCommand cmd = new(insertBitacoraSql, conn, tx))
                 {
-                    cmd.Parameters.AddWithValue("@IdExpedicion", (object?)idExpedicion ?? DBNull.Value);
+                    cmd.Parameters.AddWithValue("@IdResultadoCliente", result.Id);
+                    cmd.Parameters.AddWithValue("@IdExpedicion", (object?)idExpedicionFinal ?? DBNull.Value);
                     cmd.Parameters.AddWithValue("@NombreMision", result.MissionName);
                     cmd.Parameters.AddWithValue("@Desenlace", result.Outcome);
                     cmd.Parameters.AddWithValue("@Resumen", result.Summary);
@@ -324,12 +379,17 @@ namespace NEXUS_WindowsForms.Services
                     cmd.Parameters.AddWithValue("@Oxigeno", result.OxygenRemaining);
                     cmd.Parameters.AddWithValue("@Casco", result.HullIntegrity);
                     cmd.Parameters.AddWithValue("@Datos", result.DataRecovered);
-                    cmd.Parameters.AddWithValue("@Fecha", result.CompletedAt);
+                    cmd.Parameters.Add("@Fecha", SqlDbType.DateTime2).Value = result.CompletedAt;
                     cmd.ExecuteNonQuery();
                 }
 
-                if (idExpedicion.HasValue && idExpedicion.Value > 0)
+                if (idExpedicionFinal.HasValue && idExpedicionFinal.Value > 0)
                 {
+                    if (decisiones is not null)
+                    {
+                        SincronizarDecisiones(idExpedicionFinal.Value, decisiones, conn, tx);
+                    }
+
                     const string closeExpSql = @"
                         UPDATE dbo.Expediciones
                         SET EstadoExpedicion = 'Completada',
@@ -338,7 +398,7 @@ namespace NEXUS_WindowsForms.Services
                         WHERE IdExpedicion = @IdExpedicion;";
 
                     using SqlCommand closeCmd = new(closeExpSql, conn, tx);
-                    closeCmd.Parameters.AddWithValue("@IdExpedicion", idExpedicion.Value);
+                    closeCmd.Parameters.AddWithValue("@IdExpedicion", idExpedicionFinal.Value);
                     closeCmd.ExecuteNonQuery();
                 }
 
@@ -357,11 +417,192 @@ namespace NEXUS_WindowsForms.Services
 
                 tx.Commit();
             }
-            catch
+            catch (SqlException)
             {
-                tx.Rollback();
+                try
+                {
+                    tx.Rollback();
+                }
+                catch
+                {
+                    // A failed commit can make the transaction outcome ambiguous; verify by result ID below.
+                }
+
+                PersistedMissionResultSnapshot? persistedAfterError = null;
+                int? cadetIdAfterError = null;
+                bool verificationCompleted = false;
+                try
+                {
+                    using SqlConnection verificationConnection = GetConnection();
+                    verificationConnection.Open();
+                    persistedAfterError = ObtenerResultadoPersistido(
+                        result.Id,
+                        verificationConnection,
+                        transaction: null);
+                    cadetIdAfterError = ObtenerIdCadeteExistente(nombreCadete);
+                    verificationCompleted = true;
+                }
+                catch
+                {
+                    // Preserve and rethrow the original database exception if verification is also unavailable.
+                }
+
+                if (verificationCompleted && persistedAfterError is not null)
+                {
+                    ValidarResultadoPersistido(
+                        result,
+                        idExpedicion,
+                        cadetIdAfterError,
+                        decisiones,
+                        persistedAfterError);
+                    return;
+                }
+
                 throw;
             }
+            catch
+            {
+                try
+                {
+                    tx.Rollback();
+                }
+                catch
+                {
+                    // Preserve the original operation error.
+                }
+                throw;
+            }
+        }
+
+        private int? ObtenerIdCadeteExistente(string nombreCadete)
+        {
+            string nombreLimpio = CadetNameValidator.Normalize(nombreCadete);
+            using SqlConnection connection = GetConnection();
+            connection.Open();
+            const string sql = "SELECT IdCadete FROM dbo.Cadetes WHERE NombreCadete = @Nombre;";
+            using SqlCommand command = new(sql, connection);
+            command.Parameters.AddWithValue("@Nombre", nombreLimpio);
+            object? existingId = command.ExecuteScalar();
+            return existingId is null || existingId == DBNull.Value
+                ? null
+                : Convert.ToInt32(existingId);
+        }
+
+        private static PersistedMissionResultSnapshot? ObtenerResultadoPersistido(
+            Guid idResultado,
+            SqlConnection connection,
+            SqlTransaction? transaction)
+        {
+            const string sql = @"
+                SELECT b.IdExpedicion, e.IdCadete, b.NombreMision, b.Desenlace, b.Resumen,
+                       b.PuntuacionTotal, b.OxigenoFinal, b.CascoFinal, b.DatosFinales,
+                       b.FechaFinalizacion
+                FROM dbo.BitacoraMisiones b WITH (UPDLOCK, HOLDLOCK)
+                LEFT JOIN dbo.Expediciones e ON e.IdExpedicion = b.IdExpedicion
+                WHERE b.IdResultadoCliente = @IdResultadoCliente;";
+
+            int? idExpedicion;
+            int? idCadete;
+            string nombreMision;
+            string desenlace;
+            string resumen;
+            int puntuacion;
+            int oxigeno;
+            int casco;
+            int datos;
+            DateTime fechaFinalizacion;
+
+            using (SqlCommand command = new(sql, connection, transaction))
+            {
+                command.Parameters.AddWithValue("@IdResultadoCliente", idResultado);
+                using SqlDataReader reader = command.ExecuteReader();
+                if (!reader.Read())
+                {
+                    return null;
+                }
+
+                idExpedicion = reader.IsDBNull(0) ? null : reader.GetInt32(0);
+                idCadete = reader.IsDBNull(1) ? null : reader.GetInt32(1);
+                nombreMision = reader.GetString(2);
+                desenlace = reader.GetString(3);
+                resumen = reader.GetString(4);
+                puntuacion = reader.GetInt32(5);
+                oxigeno = reader.GetInt32(6);
+                casco = reader.GetInt32(7);
+                datos = reader.GetInt32(8);
+                fechaFinalizacion = reader.GetDateTime(9);
+            }
+
+            var decisionesPersistidas = new List<MissionDecision>();
+            if (idExpedicion.HasValue)
+            {
+                const string decisionsSql = @"
+                    SELECT Etapa, OpcionElegida
+                    FROM dbo.DecisionesExpedicion
+                    WHERE IdExpedicion = @IdExpedicion
+                    ORDER BY NumeroPaso ASC;";
+
+                using SqlCommand decisionCommand = new(decisionsSql, connection, transaction);
+                decisionCommand.Parameters.AddWithValue("@IdExpedicion", idExpedicion.Value);
+                using SqlDataReader decisionReader = decisionCommand.ExecuteReader();
+                while (decisionReader.Read())
+                {
+                    decisionesPersistidas.Add(new MissionDecision(
+                        decisionReader.GetString(0),
+                        decisionReader.GetString(1)));
+                }
+            }
+
+            return new PersistedMissionResultSnapshot(
+                idExpedicion,
+                idCadete,
+                nombreMision,
+                desenlace,
+                resumen,
+                puntuacion,
+                oxigeno,
+                casco,
+                datos,
+                fechaFinalizacion,
+                decisionesPersistidas);
+        }
+
+        internal static void ValidarResultadoPersistido(
+            MissionResult incoming,
+            int? idExpedicion,
+            int? idCadete,
+            IReadOnlyList<MissionDecision>? decisiones,
+            PersistedMissionResultSnapshot persisted)
+        {
+            if (!CoincideResultadoPersistido(incoming, idExpedicion, idCadete, decisiones, persisted))
+            {
+                throw new MissionResultConflictException(incoming.Id);
+            }
+        }
+
+        internal static bool CoincideResultadoPersistido(
+            MissionResult incoming,
+            int? idExpedicion,
+            int? idCadete,
+            IReadOnlyList<MissionDecision>? decisiones,
+            PersistedMissionResultSnapshot persisted)
+        {
+            IReadOnlyList<MissionDecision> incomingDecisions = decisiones ?? Array.Empty<MissionDecision>();
+            bool expeditionMatches = idExpedicion is > 0
+                ? persisted.IdExpedicion == idExpedicion
+                : incomingDecisions.Count > 0 || persisted.IdExpedicion is null;
+
+            return expeditionMatches &&
+                (!persisted.IdCadete.HasValue || persisted.IdCadete == idCadete) &&
+                string.Equals(persisted.NombreMision, incoming.MissionName, StringComparison.Ordinal) &&
+                string.Equals(persisted.Desenlace, incoming.Outcome, StringComparison.Ordinal) &&
+                string.Equals(persisted.Resumen, incoming.Summary, StringComparison.Ordinal) &&
+                persisted.Puntuacion == incoming.Score &&
+                persisted.Oxigeno == incoming.OxygenRemaining &&
+                persisted.Casco == incoming.HullIntegrity &&
+                persisted.Datos == incoming.DataRecovered &&
+                persisted.FechaFinalizacion == incoming.CompletedAt &&
+                persisted.Decisiones.SequenceEqual(incomingDecisions);
         }
 
         /// <summary>
@@ -409,7 +650,7 @@ namespace NEXUS_WindowsForms.Services
                 if (!par.Value.HasValue) continue;
 
                 const string decSql = @"
-                    SELECT OpcionElegida
+                    SELECT NumeroPaso, Etapa, OpcionElegida
                     FROM dbo.DecisionesExpedicion
                     WHERE IdExpedicion = @IdExpedicion
                     ORDER BY NumeroPaso ASC;";
@@ -419,11 +660,52 @@ namespace NEXUS_WindowsForms.Services
                 using SqlDataReader decReader = decCmd.ExecuteReader();
                 while (decReader.Read())
                 {
-                    par.Key.Decisions.Add(decReader.GetString(0));
+                    int numeroPaso = decReader.GetInt32(0);
+                    string etapa = decReader.IsDBNull(1) ? string.Empty : decReader.GetString(1);
+                    string opcionElegida = decReader.GetString(2);
+                    par.Key.DecisionHistoryEntries.Add(new MissionDecisionHistoryEntry(numeroPaso, etapa, opcionElegida));
+                    par.Key.DecisionHistory.Add(new MissionDecision(etapa, opcionElegida));
+                    par.Key.Decisions.Add(opcionElegida);
                 }
             }
 
             return resultados;
+        }
+
+        internal static List<(int NumeroPaso, string Etapa, string OpcionElegida)> PrepararFilasDecisiones(
+            IReadOnlyList<MissionDecision> decisiones)
+        {
+            return decisiones
+                .Select((decision, index) => (index + 1, decision.Etapa, decision.OpcionElegida))
+                .ToList();
+        }
+
+        private static void SincronizarDecisiones(
+            int idExpedicion,
+            IReadOnlyList<MissionDecision> decisiones,
+            SqlConnection connection,
+            SqlTransaction transaction)
+        {
+            const string deleteDecSql = "DELETE FROM dbo.DecisionesExpedicion WHERE IdExpedicion = @IdExpedicion;";
+            using (SqlCommand delCmd = new(deleteDecSql, connection, transaction))
+            {
+                delCmd.Parameters.AddWithValue("@IdExpedicion", idExpedicion);
+                delCmd.ExecuteNonQuery();
+            }
+
+            const string insertDecSql = @"
+                INSERT INTO dbo.DecisionesExpedicion (IdExpedicion, NumeroPaso, Etapa, OpcionElegida)
+                VALUES (@IdExpedicion, @Paso, @Etapa, @Opcion);";
+
+            foreach (var row in PrepararFilasDecisiones(decisiones))
+            {
+                using SqlCommand decCmd = new(insertDecSql, connection, transaction);
+                decCmd.Parameters.AddWithValue("@IdExpedicion", idExpedicion);
+                decCmd.Parameters.AddWithValue("@Paso", row.NumeroPaso);
+                decCmd.Parameters.AddWithValue("@Etapa", row.Etapa);
+                decCmd.Parameters.AddWithValue("@Opcion", row.OpcionElegida);
+                decCmd.ExecuteNonQuery();
+            }
         }
     }
 }

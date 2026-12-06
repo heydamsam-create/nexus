@@ -35,7 +35,7 @@ namespace NEXUS_WindowsForms.Services
         private bool _trustedSignal;
         private bool _sentProbe;
         private string? _narrativeDirective;
-        private readonly List<string> _decisions = new();
+        private readonly List<MissionDecision> _decisions = new();
         private MissionResult? _result;
 
         public int Oxygen { get; private set; } = 100;
@@ -165,7 +165,8 @@ namespace NEXUS_WindowsForms.Services
                 return null;
             }
 
-            _decisions.Add(selectedOption.Title);
+            string stageAtDecision = _stage.ToString();
+            _decisions.Add(new MissionDecision(stageAtDecision, selectedOption.Title));
 
             switch (_stage)
             {
@@ -246,7 +247,8 @@ namespace NEXUS_WindowsForms.Services
         public bool DescendedEarly => _descendedEarly;
         public bool TrustedSignal => _trustedSignal;
         public bool SentProbe => _sentProbe;
-        public IReadOnlyList<string> Decisions => _decisions.AsReadOnly();
+        public IReadOnlyList<string> Decisions => _decisions.Select(decision => decision.OpcionElegida).ToList();
+        public IReadOnlyList<MissionDecision> DecisionHistory => _decisions.AsReadOnly();
 
         public void RecordExplorationAction(string decision, int oxygenChange, int hullChange, int dataChange)
         {
@@ -255,7 +257,7 @@ namespace NEXUS_WindowsForms.Services
                 return;
             }
 
-            _decisions.Add(decision);
+            _decisions.Add(new MissionDecision(MissionStage.Exploration.ToString(), decision));
             Oxygen += oxygenChange;
             HullIntegrity += hullChange;
             DataRecovered += dataChange;
@@ -287,7 +289,7 @@ namespace NEXUS_WindowsForms.Services
             bool descendedEarly,
             bool trustedSignal,
             bool sentProbe,
-            IEnumerable<string> decisions)
+            IEnumerable<MissionDecision> decisions)
         {
             _stage = Enum.TryParse(stageKey, out MissionStage parsedStage)
                 ? parsedStage
@@ -377,7 +379,7 @@ namespace NEXUS_WindowsForms.Services
                 OxygenRemaining = Oxygen,
                 HullIntegrity = HullIntegrity,
                 DataRecovered = DataRecovered,
-                Decisions = new List<string>(_decisions)
+                Decisions = _decisions.Select(decision => decision.OpcionElegida).ToList()
             };
 
             return _result;

@@ -3,7 +3,7 @@
 ## Proyecto principal y herramientas
 
 - `NEXUS_WindowsForms/NEXUS_WindowsForms.csproj`: aplicación C# Windows Forms con `OutputType=WinExe`, `TargetFramework=net10.0-windows`, nullable e implicit usings.
-- `NEXUS.slnx`: solución activa, con referencia al proyecto Windows Forms.
+- `NEXUS.slnx`: solución activa, con referencias a la aplicación Windows Forms y al proyecto de pruebas `tests/NEXUS_WindowsForms.Tests`.
 - `nexus1.2mrj.csproj` y `Program.cs` en la raíz: prototipo de consola legado, independiente de la solución principal.
 - Las soluciones antiguas se conservan, pero sus rutas de proyecto apuntan a ubicaciones que no existen en el repositorio actual. No deben usarse para abrir la aplicación principal.
 
@@ -40,13 +40,17 @@ Server=localhost\SQLEXPRESS;Database=NexusDB;Trusted_Connection=True;TrustServer
 
 Esta instancia predeterminada pertenece al equipo de desarrollo. En otra computadora hay que definir la variable con la instancia, base y autenticación disponibles allí. La cuenta de Windows o el usuario SQL debe tener permisos sobre la base; además, la primera inicialización del esquema requiere permisos para crear/alterar objetos.
 
-El esquema se crea mediante `database/01_CreateDatabase.sql`; `database/02_AddExplorationSave.sql` agrega `EstadoExploracionJson`. El script inicial elimina y recrea las tablas existentes: solo debe usarse al preparar una base nueva o vacía. El servicio puede agregar la columna de exploración si no existe.
+Para una base nueva y vacía, el esquema se prepara en orden con `database/01_CreateDatabase.sql`, `database/02_AddExplorationSave.sql` y `database/03_AddMissionResultIdempotency.sql`. El primer script elimina y recrea tablas existentes: no se debe usar en una base con datos que se quieran conservar. La migración 03 agrega `IdResultadoCliente UNIQUEIDENTIFIER NULL` y el índice único filtrado usado por la persistencia idempotente. La conexión y el estado de una instalación no se verifican al leer este repositorio: el despliegue debe confirmar el servidor/catálogo, la columna y la definición exacta del índice antes de habilitar la aplicación. `DatabaseService` puede agregar `EstadoExploracionJson` si falta; no ejecuta automáticamente la migración 03.
 
 ## Persistencia
 
 Las partidas en curso se guardan en SQL Server en `Expediciones`, `EstadoNave` y `DecisionesExpedicion`. `EstadoNave` guarda etapa/recursos y una columna JSON (`EstadoExploracionJson`) para el estado detallado del mundo, incluida posición, inventario, habitaciones descubiertas, puertas, objetivos, desafíos, eventos, diálogos y enemigos. Se puede guardar con el botón de la misión; la actividad programa un guardado automático tras 1,2 segundos sin nuevos cambios. Las expediciones en curso se pueden seleccionar y cargar.
 
-Al terminar una misión, `DatabaseService` inserta el resultado en `BitacoraMisiones` y marca la expedición vinculada como completada. La vista `FormRegistros` consulta esa tabla y carga decisiones vinculadas desde `DecisionesExpedicion`. El evento `MissionCompleted` también escribe una copia JSON local mediante `MissionHistoryStore` en `%LOCALAPPDATA%\NEXUS\mission-history.json`; ese archivo no es la fuente que consulta `FormRegistros`.
+Al terminar una misión, `MissionResultSyncCoordinator` escribe primero el resultado completo en la cola JSON local `%LOCALAPPDATA%\NEXUS\mission-history.json` con estado `Pending`, y después intenta sincronizarlo con SQL. El archivo conserva GUID, ID de expedición, cadete y decisiones tipadas por etapa. Los `Pending` se reintentan al iniciar NEXUS y al abrir los registros. El estado se marca `Synchronized` solo después de confirmación SQL y actualización local. Si ambas escrituras fallan, el resultado permanece en memoria y la interfaz impide reiniciar silenciosamente; el usuario todavía puede aceptar cerrar y perder ese resultado.
+
+`DatabaseService.GuardarResultadoMision` usa una transacción para insertar resultado, decisiones ordenadas y actualizar estadísticas. El GUID `IdResultadoCliente` y el índice único filtrado protegen los reintentos. Un resultado existente con el mismo contenido se reconoce sin repetir efectos; si difiere, se devuelve conflicto y no se sobrescribe el registro SQL. Los registros JSON históricos sin estado explícito se tratan como `LocalOnly`, por lo que no se sincronizan automáticamente. `FormRegistros` consulta SQL, no la cola local; el estado pendiente se muestra en la pantalla de misión.
+
+El historial SQL carga las decisiones por `NumeroPaso` y muestra paso, etapa y opción. En registros antiguos sin una etapa utilizable, la interfaz presenta `Etapa no registrada` y conserva la opción.
 
 ## Requisitos para clonar y ejecutar
 
@@ -65,6 +69,8 @@ dotnet build NEXUS.slnx
 dotnet run --project NEXUS_WindowsForms/NEXUS_WindowsForms.csproj
 ```
 
+Las pruebas unitarias se ejecutan con `dotnet test tests/NEXUS_WindowsForms.Tests/NEXUS_WindowsForms.Tests.csproj`. Las pruebas SQL de integración están opt-in y permanecen omitidas salvo que se defina `NEXUS_RUN_SQL_INTEGRATION_TESTS=1` y se configure el destino aislado. La prueba de rollback que requiere un trigger temporal sigue omitida por autorización pendiente.
+
 En Visual Studio, abre `NEXUS.slnx`, restaura paquetes si se solicita, confirma `NEXUS_WindowsForms` como proyecto de inicio y ejecuta con F5. Para configurar SQL desde PowerShell antes de iniciar la aplicación:
 
 ```powershell
@@ -77,6 +83,6 @@ No guardes contraseñas ni cadenas privadas dentro del repositorio.
 
 - La aplicación depende de Windows Forms y está dirigida a `net10.0-windows`.
 - No se verificó desde esta documentación que SQL Server esté instalado o accesible en otra computadora; hay que probar la conexión allí.
-- El historial visible usa SQL Server; la copia JSON local no está integrada como fuente de recuperación para `FormRegistros`. Si falla el guardado SQL de un resultado, puede quedar la copia JSON sin que la pantalla de registros lo muestre.
+- El historial visible usa SQL Server; la pantalla de registros no muestra la cola local. Los resultados `Pending` se reintentan, y los `LocalOnly` antiguos no se envían automáticamente.
 - El prototipo de consola no forma parte de `NEXUS.slnx`; las soluciones antiguas contienen referencias rotas.
-- No hay un proyecto de pruebas automatizadas incluido en la solución principal.
+- La compilación y las pruebas se deben confirmar en el entorno de destino; la existencia del proyecto de pruebas no acredita que hayan pasado en otra máquina.
