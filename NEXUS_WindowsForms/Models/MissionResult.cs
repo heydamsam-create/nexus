@@ -1,5 +1,7 @@
 namespace NEXUS_WindowsForms.Models
 {
+    internal sealed record MissionDecisionHistoryEntry(int NumeroPaso, string Etapa, string OpcionElegida);
+
     public enum MissionSyncStatus
     {
         LocalOnly = 0,
@@ -17,6 +19,10 @@ namespace NEXUS_WindowsForms.Models
         public string NombreCadete { get; set; } = "Cadete Vance";
         public MissionSyncStatus EstadoSincronizacion { get; set; } = MissionSyncStatus.LocalOnly;
         public List<MissionDecision> DecisionHistory { get; set; } = new();
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal List<MissionDecisionHistoryEntry> DecisionHistoryEntries { get; set; } = new();
+        [System.Text.Json.Serialization.JsonExtensionData]
+        public Dictionary<string, System.Text.Json.JsonElement>? AdditionalData { get; set; } = new();
         public string MissionName { get; set; } = string.Empty;
         public DateTime CompletedAt { get; set; }
         public string Outcome { get; set; } = string.Empty;

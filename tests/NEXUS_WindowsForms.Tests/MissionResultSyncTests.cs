@@ -275,6 +275,35 @@ public class MissionResultSyncTests
     }
 
     [Fact]
+    public void QueueingNewResult_PreservesUnknownFieldsOnLegacyJsonRecords()
+    {
+        using var history = new TemporaryHistory();
+        string legacyJson = """
+            [{
+              "Id": "11111111-1111-1111-1111-111111111111",
+              "MissionName": "Legacy mission",
+              "Summary": "Legacy summary",
+              "HistoricalMetadata": { "source": "archive", "reviewed": true }
+            }]
+            """;
+        File.WriteAllText(history.FilePath, legacyJson);
+
+        MissionQueueOutcome outcome = history.Store.TryQueuePending(CreatePendingResult(), out string error);
+
+        Assert.Equal(MissionQueueOutcome.Queued, outcome);
+        Assert.Equal(string.Empty, error);
+        using JsonDocument updatedHistory = JsonDocument.Parse(File.ReadAllText(history.FilePath));
+        JsonElement historicalEntry = updatedHistory.RootElement
+            .EnumerateArray()
+            .Single(entry => entry.GetProperty("Id").GetGuid() == Guid.Parse("11111111-1111-1111-1111-111111111111"));
+        JsonElement metadata = historicalEntry.GetProperty("HistoricalMetadata");
+        Assert.Equal("archive", metadata.GetProperty("source").GetString());
+        Assert.True(metadata.GetProperty("reviewed").GetBoolean());
+        Assert.Equal("Legacy summary", historicalEntry.GetProperty("Summary").GetString());
+        Assert.Equal("LocalOnly", historicalEntry.GetProperty("EstadoSincronizacion").GetString());
+    }
+
+    [Fact]
     public void LocalAndSqlFailure_RetainsResultAndExpeditionIdForSameIdRetry()
     {
         using var blockedHistory = new BlockedHistory();

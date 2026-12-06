@@ -650,7 +650,7 @@ namespace NEXUS_WindowsForms.Services
                 if (!par.Value.HasValue) continue;
 
                 const string decSql = @"
-                    SELECT OpcionElegida
+                    SELECT NumeroPaso, Etapa, OpcionElegida
                     FROM dbo.DecisionesExpedicion
                     WHERE IdExpedicion = @IdExpedicion
                     ORDER BY NumeroPaso ASC;";
@@ -660,7 +660,12 @@ namespace NEXUS_WindowsForms.Services
                 using SqlDataReader decReader = decCmd.ExecuteReader();
                 while (decReader.Read())
                 {
-                    par.Key.Decisions.Add(decReader.GetString(0));
+                    int numeroPaso = decReader.GetInt32(0);
+                    string etapa = decReader.IsDBNull(1) ? string.Empty : decReader.GetString(1);
+                    string opcionElegida = decReader.GetString(2);
+                    par.Key.DecisionHistoryEntries.Add(new MissionDecisionHistoryEntry(numeroPaso, etapa, opcionElegida));
+                    par.Key.DecisionHistory.Add(new MissionDecision(etapa, opcionElegida));
+                    par.Key.Decisions.Add(opcionElegida);
                 }
             }
 
